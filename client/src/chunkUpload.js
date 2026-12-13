@@ -1,4 +1,4 @@
-import { apiRequest } from './api'
+import { apiRequest } from './api.js'
 
 const CHUNK_SIZE = 5 * 1024 * 1024
 const UPLOAD_CONCURRENCY = 3
@@ -234,13 +234,13 @@ async function resolveUploadSession(file, totalChunks, signal) {
     forgetUploadProgress(file)
   }
 
-  const uploadId = await initializeUpload(file.name, totalChunks, signal)
+  const uploadId = await initializeUpload(file.name, totalChunks, file.size, signal)
   writeStoredUploadId(file, uploadId)
   return { uploadId, uploadedChunks: new Set() }
 }
 
-async function initializeUpload(filename, totalChunks, signal) {
-  const params = new URLSearchParams({ filename, totalChunks: String(totalChunks) })
+async function initializeUpload(filename, totalChunks, totalBytes, signal) {
+  const params = new URLSearchParams({ filename, totalChunks: String(totalChunks), totalBytes: String(totalBytes) })
   const response = await apiRequest(`/media/init-upload?${params}`, {
     method: 'POST',
     signal
@@ -276,7 +276,14 @@ async function uploadChunk(file, uploadId, chunkIndex, totalChunks, signal) {
   formData.append('uploadId', uploadId)
   formData.append('chunkIndex', String(chunkIndex))
   formData.append('totalChunks', String(totalChunks))
-  formData.append('file', file.slice(start, end))
+  const chunk = file.slice(start, end)
+  formData.append('file', chunk)
+  // Web Crypto is available on HTTPS and localhost. Hash one chunk, never the entire video.
+  if (globalThis.crypto?.subtle) {
+    const digest = await crypto.subtle.digest('SHA-256', await chunk.arrayBuffer())
+    formData.append('sha256', Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join(''))
+  }
+  throwIfAborted(signal)
 
   const response = await apiRequest('/media/upload-chunk', {
     method: 'POST',
@@ -293,7 +300,7 @@ async function uploadChunk(file, uploadId, chunkIndex, totalChunks, signal) {
 function isRetriable(error) {
   const status = error?.status
   if (status === undefined) return true
-  if (status === 408 || status === 429) return true
+  if (status === 408 || status === 409 || status === 429) return true
   return status >= 500
 }
 

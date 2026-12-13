@@ -47,6 +47,15 @@
 - **Checkpoint recovery** — MySQL stores durable recovery state while Redis serves as hot cache for `VideoContext`, chunks, plans, Critic state, and results.
 - **Observable state** — The frontend receives task stages through SSE. Failed messages are persisted and can be republished through an administrative endpoint.
 
+## Upload and Evidence Integrity
+
+- New upload sessions include `totalBytes`. The backend validates the chunk count, each chunk's expected length (including the final chunk), the complete index range, and the merged file length. Older clients may omit the new parameter; non-final chunks must still be exactly 5 MiB.
+- On HTTPS or localhost, the frontend hashes each chunk with Web Crypto SHA-256. The backend verifies a supplied `sha256` before accepting the chunk. This uses at most one chunk buffer per upload worker rather than buffering an entire video. Checksums remain optional for older clients and environments without Web Crypto; they do not authenticate the uploader or replace authorization.
+- A Redis-backed session read/write lock permits parallel uploads of different chunks while excluding merge operations. A separate per-chunk lock and completed-index check prevent acknowledged chunks from being overwritten by retries. Transient lock conflicts return HTTP 409 and use the client's bounded backoff.
+- Evidence validation accepts only recognized ASR/OCR source labels and preserves punctuation and symbols during quote matching, so signed numbers and decimals cannot be silently normalized into different values. Exact source matching is a structural check, not proof that a conclusion follows semantically; the Critic and evaluation remain necessary.
+
+These changes do not provide a transaction across Redis, MySQL and MinIO. Abandoned chunk cleanup, durable upload recovery after Redis data loss, whole-file client/server hash comparison, and object-store/database completion reconciliation remain separate work. The application still merges chunks through a backend temporary file, not S3 multipart completion. Deploy backend and frontend together; earlier sessions do not retroactively gain declared-size validation. Validate distributed lock behavior with the deployed Redis/MinIO services before relying on production concurrency guarantees.
+
 ## Technology Stack
 
 - **Frontend:** Vue 3, Vite, SSE, and Marked for the upload flow, Agent workspace, live progress, and safe Markdown rendering.
