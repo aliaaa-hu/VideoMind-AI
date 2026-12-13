@@ -11,6 +11,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class EvidenceVerificationServiceTest {
 
+    @Test
+    void preservesNumericMeaningAndRejectsUnknownSources() {
+        VideoContext numericContext = new VideoContext("video.mp4", "review", List.of(
+                new VideoContext.VideoSegment(0, 60_000, "Return: -5%. Ratio: 1.5.", List.of(), List.of())));
+        assertFalse(service.supported(numericContext, new AnalysisResult.Evidence(1, "ASR", "Return: 5%", "return")));
+        assertFalse(service.supported(numericContext, new AnalysisResult.Evidence(1, "ASR", "Ratio: 15", "ratio")));
+        assertFalse(service.supported(numericContext, new AnalysisResult.Evidence(1, "NOT_ASR", "Return: -5%", "return")));
+        assertTrue(service.supported(numericContext, new AnalysisResult.Evidence(1, "ASR", "Return: -5%", "return")));
+    }
+
+    @Test
+    void rejectsEvidenceAtTheExclusiveEndOfASegment() {
+        assertFalse(service.supported(context, new AnalysisResult.Evidence(
+                180_000, "ASR", "接下来讲解二叉树的前序遍历", "前序遍历")));
+    }
+
     private final EvidenceVerificationService service = new EvidenceVerificationService();
     private final VideoContext context = new VideoContext(
             "lesson.mp4",

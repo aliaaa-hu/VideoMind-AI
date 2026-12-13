@@ -17,7 +17,7 @@ public class EvidenceVerificationService {
     public boolean supported(VideoContext context, AnalysisResult.Evidence evidence) {
         if (context == null || evidence == null || evidence.content().isBlank()) return false;
         String source = evidence.source().toUpperCase(Locale.ROOT);
-        if (!source.contains("ASR") && !source.contains("OCR")) return false;
+        if (!java.util.Set.of("ASR", "OCR", "ASR+OCR", "OCR+ASR").contains(source)) return false;
 
         return context.segments().stream()
                 .filter(segment -> containsTimestamp(segment, evidence.timestampMs()))
@@ -57,6 +57,6 @@ public class EvidenceVerificationService {
     private String normalize(String value) {
         return value == null
                 ? ""
-                : value.toLowerCase(Locale.ROOT).replaceAll("[\\p{P}\\p{S}\\s]+", "");
+                : value.toLowerCase(Locale.ROOT).replaceAll("[\\s\\p{Z}]+", "");
     }
 }

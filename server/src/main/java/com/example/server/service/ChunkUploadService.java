@@ -5,6 +5,7 @@ import com.example.server.entity.MediaFile;
 import com.example.server.exception.BusinessException;
 import com.example.server.utils.MinioUtils;
 import org.redisson.api.RLock;
+import org.redisson.api.RReadWriteLock;
 import org.redisson.api.RedissonClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -56,15 +57,25 @@ public class ChunkUploadService {
     }
 
     public String initialize(String filename, int totalChunks, Long userId) throws IOException {
+        return initialize(filename, totalChunks, userId, null);
+    }
+
+    public String initialize(String filename, int totalChunks, Long userId, Long totalBytes) throws IOException {
         String normalizedFilename = mediaService.normalizeVideoFilename(filename);
         if (totalChunks <= 0 || totalChunks > MAX_TOTAL_CHUNKS) {
             throw new IllegalArgumentException("totalChunks must be between 1 and " + MAX_TOTAL_CHUNKS);
         }
         if (userId == null) throw new SecurityException("missing authenticated user");
+        if (totalBytes != null && (totalBytes <= 0
+                || totalBytes > MAX_TOTAL_CHUNKS * MAX_CHUNK_BYTES
+                || (totalBytes - 1) / MAX_CHUNK_BYTES + 1 != totalChunks)) {
+            throw new IllegalArgumentException("file size does not match totalChunks");
+        }
 
         String uploadId = UUID.randomUUID().toString();
         Map<String, String> metadata = new HashMap<>();
         metadata.put("filename", normalizedFilename);
+        if (totalBytes != null) metadata.put("totalBytes", String.valueOf(totalBytes));
         metadata.put("totalChunks", String.valueOf(totalChunks));
         metadata.put("userId", String.valueOf(userId));
         redisTemplate.opsForHash().putAll(uploadKey(uploadId), metadata);
@@ -87,32 +98,77 @@ public class ChunkUploadService {
                             int totalChunks,
                             MultipartFile chunk,
                             Long userId) throws Exception {
+        uploadChunk(uploadId, chunkIndex, totalChunks, chunk, userId, null);
+    }
+
+    public void uploadChunk(String uploadId, int chunkIndex, int totalChunks,
+                            MultipartFile chunk, Long userId, String sha256) throws Exception {
         if (chunk == null || chunk.isEmpty()) throw new IllegalArgumentException("chunk is empty");
         if (chunk.getSize() > MAX_CHUNK_BYTES) {
             throw new IllegalArgumentException("chunk size cannot exceed 5MB");
         }
 
-        Map<Object, Object> metadata = requireUpload(uploadId, userId);
-        int expectedChunks = Integer.parseInt(String.valueOf(metadata.get("totalChunks")));
-        if (totalChunks != expectedChunks || chunkIndex < 0 || chunkIndex >= expectedChunks) {
-            throw new IllegalArgumentException("invalid chunk index or totalChunks");
+        if (sha256 != null) {
+            if (!sha256.matches("[a-fA-F0-9]{64}")) throw new IllegalArgumentException("invalid chunk SHA-256");
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (InputStream input = chunk.getInputStream();
+                 var checked = new java.security.DigestInputStream(input, digest)) {
+                checked.transferTo(OutputStream.nullOutputStream());
+            }
+            if (!HexFormat.of().formatHex(digest.digest()).equalsIgnoreCase(sha256)) {
+                throw new IllegalArgumentException("chunk SHA-256 mismatch; upload the original chunk again");
+            }
         }
-
-        try (InputStream inputStream = chunk.getInputStream()) {
-            minioUtils.uploadObject(
-                    chunkObjectName(uploadId, chunkIndex),
-                    inputStream,
-                    chunk.getSize(),
-                    "application/octet-stream");
+        validateUploadId(uploadId);
+        // Readers allow different chunks to upload concurrently; the writer excludes merging.
+        RReadWriteLock sessionLock = redissonClient.getReadWriteLock("lock:upload:session:" + uploadId);
+        RLock readLock = sessionLock.readLock();
+        if (!readLock.tryLock()) {
+            throw new BusinessException(ErrorCode.CONFLICT, "This upload is being merged. Please retry shortly.");
         }
-        redisTemplate.opsForSet().add(partsKey(uploadId), String.valueOf(chunkIndex));
-        redisTemplate.expire(uploadKey(uploadId), 1, TimeUnit.DAYS);
-        redisTemplate.expire(partsKey(uploadId), 1, TimeUnit.DAYS);
+        try {
+            RLock chunkLock = redissonClient.getLock("lock:upload:chunk:" + uploadId + ":" + chunkIndex);
+            if (!chunkLock.tryLock()) {
+                throw new BusinessException(ErrorCode.CONFLICT, "This chunk is already uploading. Please retry shortly.");
+            }
+            try {
+                Map<Object, Object> metadata = requireUpload(uploadId, userId);
+                int expectedChunks = Integer.parseInt(String.valueOf(metadata.get("totalChunks")));
+                if (totalChunks != expectedChunks || chunkIndex < 0 || chunkIndex >= expectedChunks) {
+                    throw new IllegalArgumentException("invalid chunk index or totalChunks");
+                }
+                Object declaredSize = metadata.get("totalBytes");
+                if (declaredSize != null) {
+                    long totalBytes = Long.parseLong(declaredSize.toString());
+                    long expectedBytes = Math.min(MAX_CHUNK_BYTES, totalBytes - chunkIndex * MAX_CHUNK_BYTES);
+                    if (chunk.getSize() != expectedBytes) {
+                        throw new IllegalArgumentException("chunk size does not match the declared file size");
+                    }
+                } else if (chunkIndex < expectedChunks - 1 && chunk.getSize() != MAX_CHUNK_BYTES) {
+                    throw new IllegalArgumentException("non-final chunks must contain exactly 5 MiB");
+                }
+                // Acknowledged chunks are immutable: retries must not overwrite them during resume.
+                if (Boolean.TRUE.equals(redisTemplate.opsForSet().isMember(partsKey(uploadId), String.valueOf(chunkIndex)))) {
+                    return;
+                }
+                try (InputStream inputStream = chunk.getInputStream()) {
+                    minioUtils.uploadObject(chunkObjectName(uploadId, chunkIndex), inputStream,
+                            chunk.getSize(), "application/octet-stream");
+                }
+                redisTemplate.opsForSet().add(partsKey(uploadId), String.valueOf(chunkIndex));
+                redisTemplate.expire(uploadKey(uploadId), 1, TimeUnit.DAYS);
+                redisTemplate.expire(partsKey(uploadId), 1, TimeUnit.DAYS);
+            } finally {
+                if (chunkLock.isHeldByCurrentThread()) chunkLock.unlock();
+            }
+        } finally {
+            if (readLock.isHeldByCurrentThread()) readLock.unlock();
+        }
     }
 
     public MediaFile complete(String uploadId, Long userId) throws Exception {
         validateUploadId(uploadId);
-        RLock mergeLock = redissonClient.getLock("lock:upload:merge:" + uploadId);
+        RLock mergeLock = redissonClient.getReadWriteLock("lock:upload:session:" + uploadId).writeLock();
         if (!mergeLock.tryLock()) {
             throw new BusinessException(ErrorCode.CONFLICT, "This upload is being merged. Please try again later.");
         }
@@ -125,7 +181,8 @@ public class ChunkUploadService {
             String filename = String.valueOf(metadata.get("filename"));
             int totalChunks = Integer.parseInt(String.valueOf(metadata.get("totalChunks")));
             Set<Integer> uploadedChunks = uploadedChunks(uploadId, userId);
-            if (uploadedChunks.size() != totalChunks) {
+            if (uploadedChunks.size() != totalChunks
+                    || !uploadedChunks.containsAll(java.util.stream.IntStream.range(0, totalChunks).boxed().toList())) {
                 throw new BusinessException(ErrorCode.CONFLICT,
                         "Not all chunks are uploaded yet (" + uploadedChunks.size() + "/" + totalChunks + ").");
             }
@@ -141,6 +198,10 @@ public class ChunkUploadService {
                     }
                 }
 
+                Object declaredSize = metadata.get("totalBytes");
+                if (declaredSize != null && Files.size(mergedFile) != Long.parseLong(declaredSize.toString())) {
+                    throw new BusinessException(ErrorCode.CONFLICT, "Merged file size does not match the declared file size.");
+                }
                 String fileUrl = minioUtils.uploadLocalFile(mergedFile.toFile(), filename);
                 MediaFile mediaFile = mediaService.saveUploadedMedia(
                         filename, fileUrl, userId, HexFormat.of().formatHex(digest.digest()));

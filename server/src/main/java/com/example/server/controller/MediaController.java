@@ -38,8 +38,9 @@ public class MediaController {
     @PostMapping("/init-upload")
     public Result<String> initUpload(@RequestParam String filename,
                                      @RequestParam int totalChunks,
+                                     @RequestParam(required = false) Long totalBytes,
                                      @RequestAttribute(AuthService.REQUEST_USER_ID) Long userId) throws Exception {
-        return Result.ok(chunkUploadService.initialize(filename, totalChunks, userId));
+        return Result.ok(chunkUploadService.initialize(filename, totalChunks, userId, totalBytes));
     }
 
     @GetMapping("/upload-status")
@@ -54,8 +55,9 @@ public class MediaController {
                                     @RequestParam int chunkIndex,
                                     @RequestParam int totalChunks,
                                     @RequestParam("file") MultipartFile file,
+                                    @RequestParam(required = false) String sha256,
                                     @RequestAttribute(AuthService.REQUEST_USER_ID) Long userId) throws Exception {
-        chunkUploadService.uploadChunk(uploadId, chunkIndex, totalChunks, file, userId);
+        chunkUploadService.uploadChunk(uploadId, chunkIndex, totalChunks, file, userId, sha256);
         return Result.ok();
     }
 
