@@ -1,8 +1,6 @@
 <div align="center">
   <h2>VideoMind-AI</h2>
-  <p>
-    <a href="https://github.com/aliaaa-hu/VideoMind-AI/stargazers"><img src="https://img.shields.io/github/stars/aliaaa-hu/VideoMind-AI?style=flat-square" alt="GitHub Stars"></a>
-  </p>
+  
 </div>
 
 <div align="center">
